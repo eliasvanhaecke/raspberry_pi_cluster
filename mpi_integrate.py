@@ -13,7 +13,7 @@ Approach:
   2. The sub-intervals are split into contiguous blocks, one per rank
      (same block_range() split as mpi_sieve.py).
   3. Each rank applies Simpson's rule to every sub-interval in its block:
-         h/6 * ( f(x_i) + 4 f(x_i + h/2) + f(x_i+1) )
+         h/6 * (f(x_i) + 4 f(x_i + h/2) + f(x_i+1))
      Blocks are completely independent, so NO communication is needed
      during the computation.
   4. The partial sums are combined with a single reduce on rank 0.
@@ -40,8 +40,8 @@ INTEGRANDS = {
     # integral of exp(-x^2) over [-6,6] is sqrt(pi) * erf(6)
     "gauss": (lambda x: np.exp(-x * x), -6.0, 6.0,
               math.sqrt(math.pi) * math.erf(6.0)),
-    #"crazy": (lambda x: np.exp(np.sin(x * x) * np.cos(x) * np.cos(x))),
-    # crazy function to ensure long compute times
+    "crazy": (lambda x: np.exp(np.sin(x)) * np.cos(2*x*x*x), 0.0, 2*math.pi, 0.77042)
+    # crazy function to ensure long compute times, 
 }
 
 CHUNK = 1_000_000  # points evaluated per numpy call
