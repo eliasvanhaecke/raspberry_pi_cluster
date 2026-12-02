@@ -12,10 +12,8 @@ the same job on growing subsets of those processes (using sub-communicators):
     mpirun -np 12 --hostfile hosts python3 mpi_benchmark.py integrate:crazy 100000000 1
 
 Arguments (all optional):
-    workload   "sieve" (default), "pi" (Monte Carlo estimate of pi) or
-               "integrate[:pi|sin|gauss]" (Simpson integration, mpi_integrate.py)
-    size       sieve: N, the upper limit.  pi: number of random samples.
-               integrate: number of Simpson sub-intervals.
+    workload   "sieve" (default) or "integrate[:pi|sin|gauss]" (Simpson integration, mpi_integrate.py)
+    size       sieve: N, the upper limit. integrate: number of Simpson sub-intervals.
     repeats    timed repetitions per process count (default 10)
     counts     comma-separated process counts, e.g. 1,2,4,8,12
                (default: powers of two up to -np, plus -np itself)
@@ -65,22 +63,6 @@ def make_integrate(name):
     return run_integrate
 
 
-def run_pi(comm, samples, trial):
-    """Monte Carlo estimate of pi from `samples` random points."""
-    rank, size = comm.Get_rank(), comm.Get_size()
-    n = samples // size + (1 if rank < samples % size else 0)
-    rng = np.random.default_rng([trial, rank])  # different stream per rank
-    inside, done, chunk = 0, 0, 1_000_000
-    while done < n:
-        m = min(chunk, n - done)
-        x = rng.random(m)
-        y = rng.random(m)
-        inside += int(np.count_nonzero(x * x + y * y <= 1.0))
-        done += m
-    total = comm.reduce(inside, op=MPI.SUM, root=0)
-    return 4.0 * total / samples if rank == 0 else None
-
-
 # ----- main -----
 def default_counts(world):
     counts, k = [], 1
@@ -110,7 +92,7 @@ def main():
         integrand = workload.partition(":")[2] or "pi"
         work = make_integrate(integrand) if integrand in INTEGRANDS else None
     else:
-        work = {"sieve": run_sieve, "pi": run_pi}.get(workload)
+        work = {"sieve": run_sieve}.get(workload)
     if work is None:
         if rank == 0:
             print("workload must be 'sieve', 'pi' or "
