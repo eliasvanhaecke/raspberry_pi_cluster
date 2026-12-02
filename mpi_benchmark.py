@@ -9,6 +9,7 @@ the same job on growing subsets of those processes (using sub-communicators):
     mpirun -np 12 --hostfile hosts python3 mpi_benchmark.py pi 100000000 10
     mpirun -np 12 --hostfile hosts python3 mpi_benchmark.py integrate 100000000 10
     mpirun -np 12 --hostfile hosts python3 mpi_benchmark.py integrate:gauss 100000000 10
+    mpirun -np 12 --hostfile hosts python3 mpi_benchmark.py integrate:crazy 100000000 1
 
 Arguments (all optional):
     workload   "sieve" (default), "pi" (Monte Carlo estimate of pi) or
@@ -36,7 +37,6 @@ import sys
 import numpy as np
 from mpi4py import MPI
 
-import matplotlib.pyplot as plt
 
 from mpi_sieve import block_range, simple_sieve, block_sieve
 from mpi_integrate import INTEGRANDS, parallel_integrate
