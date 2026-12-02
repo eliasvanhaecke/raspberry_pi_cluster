@@ -15,10 +15,19 @@ Terms used in the report
               extra processes add nothing, negative means it got slower.
   k_sat       the last process count before the marginal gain drops below 0.5,
               i.e. where adding more processes stops paying off.
-  f           Amdahl "serial + overhead" fraction, fitted from S(k):
+  f (Amdahl)  "serial + overhead" fraction, fitted over all k at one N from
                   S(k) = 1 / (f + (1 - f) / k)
               S can never exceed 1/f however many processes you add. f includes
               communication and imbalance, not just code that is truly serial.
+  f measured  the serial phase (work every rank repeats, e.g. the sieve's base
+              primes) divided by the 1-process time. This is the "pure" Amdahl
+              serial fraction, without any overhead.
+  Karp-Flatt  e(k) = (1/S - 1/k) / (1 - 1/k): Amdahl's f solved from ONE
+              measured speedup. Constant e = truly serial code; e growing with
+              k = overhead that grows with the number of processes.
+  MPI overhead  wall time minus the work of the busiest rank: the time the
+              message passing added (see overhead_breakdown() in mpi_sieve.py).
+  imbalance   work of the busiest rank minus the average work.
 """
 import csv
 import math
@@ -53,6 +62,20 @@ def group(rows):
 
 
 # ----------------------------------------------------------------- analysis
+def karp_flatt(s, k):
+    """Experimentally determined serial fraction from one speedup S at k procs."""
+    if k <= 1 or not s or s <= 0:
+        return None
+    return (1 / s - 1 / k) / (1 - 1 / k)
+
+
+def amdahl_speedup(f, k):
+    """Speedup Amdahl's law predicts at k processes for serial fraction f."""
+    if f is None:
+        return None
+    return 1 / (f + (1 - f) / k)
+
+
 def amdahl_fit(points):
     """Least-squares serial fraction from [(k, speedup), ...] (k > 1 only)."""
     num = den = 0.0
@@ -96,11 +119,22 @@ def _fmt_n(n, never="never"):
     return never if n is None else f"{n:,}"
 
 
+def _fmt(v, fmt, none="-"):
+    return none if v is None else format(v, fmt)
+
+
+def _limit(f):
+    if f is None:
+        return "-"
+    return "unbounded" if f < 1e-6 else f"{1 / f:.1f}x"
+
+
 def report(rows):
     by_n = group(rows)
     ns = sorted(by_n)
     ks = sorted({r["procs"] for r in rows})
     nodes = {r["procs"]: r["nodes"] for r in rows}
+    has_ovh = any(r.get("mpi_overhead_s") is not None for r in rows)
     out = []
     add = out.append
 
@@ -121,43 +155,52 @@ def report(rows):
             f"{_fmt_n(threshold_n(by_n, ns, k, 'efficiency', 0.8)):>20}")
 
     # 2. per N: best count, Amdahl fit, saturation
-    add("\n=== 2. Per problem size ===")
+    add("\n=== 2. Per problem size (Amdahl) ===")
     add(f"{'N':>16} {'best k':>6} {'best t(s)':>10} {'speedup':>8} "
-        f"{'eff':>5} {'f (Amdahl)':>11} {'max speedup':>12} {'k_sat':>6}")
+        f"{'eff':>5} {'f fitted':>9} {'max S':>10} {'f measured':>11} "
+        f"{'max S':>10} {'k_sat':>6}")
     for n in ns:
         row = by_n[n]
         pts = sorted((k, r["speedup"]) for k, r in row.items()
                      if r["speedup"] is not None)
         best = min(row.values(), key=lambda r: r["mean_s"])
         f = amdahl_fit(pts)
-        if f is None:
-            f_s, m_s = "-", "-"
-        else:
-            f_s = f"{f:.4f}"
-            m_s = "unbounded" if f < 1e-6 else f"{1 / f:.1f}x"
+        f_meas = row[min(row)].get("serial_frac_measured")
         ksat = saturation_k(pts)
         add(f"{n:>16,} {best['procs']:>6} {best['mean_s']:>10.4f} "
             f"{best['speedup']:>7.2f}x {best['efficiency']:>5.0%} "
-            f"{f_s:>11} {m_s:>12} "
+            f"{_fmt(f, '.5f'):>9} {_limit(f):>10} "
+            f"{_fmt(f_meas, '.5f'):>11} {_limit(f_meas):>10} "
             f"{('>=' + str(pts[-1][0])) if ksat is None else ksat:>6}")
+    add("f fitted includes MPI overhead and imbalance; f measured is only the "
+        "work every rank repeats. The gap between them is the cost of "
+        "parallelising.")
 
     # 3. detail at the largest N
     n = ns[-1]
-    add(f"\n=== 3. Scaling at the largest N = {n:,} ===")
-    add(f"{'procs':>5} {'nodes':>5} {'mean(s)':>10} {'speedup':>8} "
-        f"{'eff':>5} {'marginal':>9} {'Karp-Flatt':>11} {'latency(us)':>12}")
     row = by_n[n]
     pts = sorted((k, r["speedup"]) for k, r in row.items())
+    f = amdahl_fit(pts)
+    add(f"\n=== 3. Scaling at the largest N = {n:,} "
+        f"(Amdahl f = {_fmt(f, '.5f')}) ===")
+    add(f"{'procs':>5} {'nodes':>5} {'mean(s)':>10} {'speedup':>8} "
+        f"{'Amdahl S':>9} {'eff':>5} {'marginal':>9} {'Karp-Flatt':>11} "
+        f"{'MPI ovh(ms)':>12} {'ovh%':>6} {'imbal%':>7} {'latency(us)':>12}")
     marg = dict(marginal_gains(pts))
     for k in sorted(row):
         r = row[k]
-        kf = "-" if r["karp_flatt"] is None else f"{r['karp_flatt']:.4f}"
+        kf = _fmt(r["karp_flatt"], ".4f")
         mg = "-" if k not in marg else f"{marg[k]:.2f}"
         lat = ("-" if r["allreduce_latency_s"] is None
                else f"{r['allreduce_latency_s'] * 1e6:.0f}")
+        ovh = r.get("mpi_overhead_s")
         add(f"{k:>5} {r['nodes']:>5} {r['mean_s']:>10.4f} "
-            f"{r['speedup']:>7.2f}x {r['efficiency']:>5.0%} "
-            f"{mg:>9} {kf:>11} {lat:>12}")
+            f"{r['speedup']:>7.2f}x {_fmt(amdahl_speedup(f, k), '8.2f'):>8}x "
+            f"{r['efficiency']:>5.0%} "
+            f"{mg:>9} {kf:>11} "
+            f"{_fmt(None if ovh is None else ovh * 1e3, '.3f'):>12} "
+            f"{_fmt(r.get('mpi_overhead_frac'), '.2%'):>6} "
+            f"{_fmt(r.get('imbalance_frac'), '.2%'):>7} {lat:>12}")
     ksat = saturation_k(pts)
     if ksat is None:
         add(f"-> still scaling at {pts[-1][0]} processes "
@@ -172,7 +215,27 @@ def report(rows):
         "overhead (communication/imbalance) rather than inherently serial code; "
         "if it jumps when 'nodes' goes up, the network is the limit.")
 
-    # 4. quality warnings
+    # 4. MPI message-passing overhead over all N
+    if has_ovh:
+        add("\n=== 4. MPI message-passing overhead per process count ===")
+        add(f"{'procs':>5} {'nodes':>5} {'median ovh(ms)':>15} {'max ovh(ms)':>12} "
+            f"{'ovh% at smallest N':>19} {'ovh% at largest N':>18}")
+        for k in ks:
+            vals = [by_n[m][k]["mpi_overhead_s"] for m in ns
+                    if k in by_n[m] and by_n[m][k].get("mpi_overhead_s") is not None]
+            if not vals:
+                continue
+            vals_sorted = sorted(vals)
+            med = vals_sorted[len(vals) // 2]
+            first = next(by_n[m][k] for m in ns if k in by_n[m])
+            last = next(by_n[m][k] for m in reversed(ns) if k in by_n[m])
+            add(f"{k:>5} {nodes[k]:>5} {med * 1e3:>15.3f} {max(vals) * 1e3:>12.3f} "
+                f"{_fmt(first.get('mpi_overhead_frac'), '.2%'):>19} "
+                f"{_fmt(last.get('mpi_overhead_frac'), '.2%'):>18}")
+        add("The overhead is roughly a fixed time per run, so its share falls "
+            "as N grows: that is why MPI only pays off above some N.")
+
+    # 5. quality warnings
     bad = [r for r in rows if r.get("result_ok") == 0]
     hot = [r for r in rows if r.get("throttle_flags") not in (None, "", "0x0")]
     noisy = [r for r in rows if r["std_s"] and r["mean_s"]
@@ -204,7 +267,7 @@ def plot(rows, path, title=""):
     cmap = plt.get_cmap("viridis")
     color = {k: cmap(i / max(1, len(ks) - 1) * 0.9) for i, k in enumerate(ks)}
 
-    fig, ax = plt.subplots(2, 2, figsize=(14, 10))
+    fig, ax = plt.subplots(2, 3, figsize=(20, 10))
 
     for k in ks:
         xs = [n for n in ns if k in by_n[n]]
@@ -220,16 +283,47 @@ def plot(rows, path, title=""):
     ax[0, 0].legend(title="processes", fontsize=8)
     ax[0, 1].legend(title="processes", fontsize=8)
 
+    # MPI overhead share of the run time
+    any_ovh = False
+    for k in ks:
+        xs = [n for n in ns if k in by_n[n]
+              and (by_n[n][k].get("mpi_overhead_frac") or 0) > 0]
+        if xs:
+            any_ovh = True
+            ax[0, 2].plot(xs, [by_n[n][k]["mpi_overhead_frac"] for n in xs],
+                          marker="o", ms=3, color=color[k], label=f"{k}")
+    if any_ovh:
+        ax[0, 2].set(xscale="log", yscale="log", xlabel="N",
+                     ylabel="MPI overhead / run time",
+                     title="MPI message-passing overhead share")
+        ax[0, 2].legend(title="processes", fontsize=8)
+    else:
+        ax[0, 2].set_axis_off()
+        ax[0, 2].text(0.5, 0.5, "no MPI overhead columns in this CSV",
+                      ha="center", va="center")
+
     picks = sorted({ns[round(i * (len(ns) - 1) / min(5, len(ns) - 1))]
                     for i in range(min(5, len(ns) - 1) + 1)}) if len(ns) > 1 else ns
     for n in picks:
         pts = sorted((k, r["speedup"]) for k, r in by_n[n].items())
-        ax[1, 0].plot([p[0] for p in pts], [p[1] for p in pts], marker="o",
-                      label=f"N={n:,}")
+        line, = ax[1, 0].plot([p[0] for p in pts], [p[1] for p in pts],
+                              marker="o", label=f"N={n:,}")
+        f = amdahl_fit(pts)
+        if f is not None:
+            ax[1, 0].plot(ks, [amdahl_speedup(f, k) for k in ks], ls=":",
+                          color=line.get_color(), lw=1)
+        kf = [(k, r["karp_flatt"]) for k, r in sorted(by_n[n].items())
+              if r.get("karp_flatt") is not None]
+        if kf:
+            ax[1, 2].plot([p[0] for p in kf], [p[1] for p in kf], marker="o",
+                          color=line.get_color(), label=f"N={n:,}")
     ax[1, 0].plot(ks, ks, "k--", lw=1, label="ideal")
     ax[1, 0].set(xlabel="processes", ylabel="speedup",
-                 title="Strong scaling at selected N")
+                 title="Strong scaling at selected N (dotted = Amdahl fit)")
     ax[1, 0].legend(fontsize=8)
+    ax[1, 2].set(xlabel="processes", ylabel="Karp-Flatt e",
+                 title="Karp-Flatt metric (rising = overhead grows with k)")
+    ax[1, 2].legend(fontsize=8)
 
     grid = [[by_n[n][k]["efficiency"] if k in by_n[n] else float("nan")
              for k in ks] for n in ns]

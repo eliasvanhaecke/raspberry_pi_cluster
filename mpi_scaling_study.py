@@ -3,23 +3,31 @@
 Scaling study: when does MPI parallelisation start to pay off, and where does
 adding more processes / Pis stop helping?
 
-Launch ONE mpirun that uses every core in the cluster:
+Launch ONE mpirun that uses every core in the cluster (4 Pis x 4 cores):
 
-    mpirun -np 12 --hostfile hosts --bind-to core python3 mpi_scaling_study.py sieve 1e9
-    mpirun -np 12 --hostfile hosts --bind-to core python3 mpi_scaling_study.py integrate:gauss 2e9 --points 20
-    mpirun -np 12 --hostfile hosts --bind-to core python3 mpi_scaling_study.py pi 1e9 --max-run-time 120
+    mpirun -np 16 --hostfile hosts --bind-to core python3 mpi_scaling_study.py sieve 1e9
+    mpirun -np 16 --hostfile hosts --bind-to core python3 mpi_scaling_study.py integrate:gauss 2e9 --points 20
+    mpirun -np 16 --hostfile hosts --bind-to core python3 mpi_scaling_study.py integrate 1e9 --max-run-time 120
 
 Positional arguments
-    algorithm   sieve | pi | integrate | integrate:<pi|sin|gauss>
+    algorithm   sieve | integrate | integrate:<pi|sin|gauss|crazy>
                 (the same workloads as mpi_benchmark.py)
-    max_n       the final, largest problem size (sieve: upper limit, pi:
-                random samples, integrate: Simpson sub-intervals)
+    max_n       the final, largest problem size (sieve: upper limit,
+                integrate: Simpson sub-intervals)
 
 How it works
     N is increased geometrically from --min-n to max_n in --points steps.
     At every N the job is run with every process count in --counts (default:
     1, 2, 4, 8, ... plus every full node and the total), exactly like
     mpi_benchmark.py (sub-communicators, 1 warm-up run + timed repeats).
+
+Metrics per (N, process count)
+    speedup, efficiency, Karp-Flatt, and the time split from
+    overhead_breakdown() in mpi_sieve.py: serial work, parallel compute,
+    load imbalance and MPI message-passing overhead.
+Metrics per N (after all process counts at that N have run)
+    Amdahl f fitted over all process counts (+ the maximum speedup 1/f),
+    the measured serial fraction, and the speedup Amdahl predicts at each k.
 
 Safety / quality features
     --max-run-time   stop the sweep once the single-process run is predicted
@@ -28,24 +36,33 @@ Safety / quality features
     --time-limit     overall wall-clock cap for the whole study (seconds).
     --config-budget  repeats are reduced automatically for slow runs, so
                      small N gets many repeats and huge N only a few.
-    Results are written after every configuration, so an interrupted study
-    keeps everything measured so far.
-    BLAS/OpenMP threads are pinned to 1 so processes never oversubscribe.
+    The raw CSV is written after every configuration, the summary CSV after
+    every N, so an interrupted study keeps everything measured so far.
+    BLAS/OpenMP threads are pinned to 1 so processes never oversubscribe
+    (see the comment at the top of the code).
     Per configuration it also records the allreduce latency (network cost),
     Pi temperature and throttling flags (vcgencmd), and checks that all
     process counts give the same answer.
 
 Output files (prefix chosen with --out)
-    <prefix>_raw.csv      one row per run: N, procs, trial, time, result, ...
+    <prefix>_raw.csv      one row per run: N, procs, trial, time, result,
+                          time split (serial/compute/imbalance/MPI overhead)
     <prefix>_summary.csv  one row per (N, procs): mean/std/median/min/max,
-                          speedup, efficiency, Karp-Flatt, latency, ...
+                          speedup, efficiency, Karp-Flatt, Amdahl, overhead, ...
     <prefix>_meta.json    arguments, hosts, library versions
-    <prefix>_report.txt   crossover N, saturation point, Amdahl fit
+    <prefix>_report.txt   crossover N, saturation point, Amdahl fit, overhead
     <prefix>.png          plots (if matplotlib is installed)
 """
 import os
 
-# one thread per process: with MPI doing the parallelism, extra numpy/BLAS threads would only fight over the same 4 cores per Pi
+# Thread pinning: one thread per process.
+# numpy can hand some operations to a BLAS/OpenMP library that starts one
+# thread per core. With MPI we already run one process per core (4 per Pi),
+# so if each of them also started 4 threads there would be 16 threads
+# fighting over 4 cores: the OS keeps switching between them and the
+# timings get slower and noisier. These variables tell those libraries to
+# use 1 thread. They are read only once, when numpy is imported, so this
+# block must stay above "import numpy".
 for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
            "NUMEXPR_NUM_THREADS"):
     os.environ.setdefault(_v, "1")
@@ -65,15 +82,21 @@ from datetime import datetime
 import numpy as np
 from mpi4py import MPI
 
-import analyze_scaling
-from mpi_benchmark import get_workload
+import analyze_scaling as an
+from mpi_benchmark import get_workload, timed_run
 from mpi_integrate import INTEGRANDS
 
+BREAKDOWN_KEYS = ("serial_s", "compute_s", "imbalance_s", "comm_s",
+                  "mpi_overhead_s")
 RAW_FIELDS = ["N", "procs", "nodes", "trial", "warmup", "time_s",
-              "result", "error", "result_ok"]
+              *BREAKDOWN_KEYS, "result", "error", "result_ok"]
 SUMMARY_FIELDS = ["N", "procs", "nodes", "n_per_proc", "repeats",
                   "mean_s", "std_s", "median_s", "min_s", "max_s",
                   "speedup", "speedup_best", "efficiency", "karp_flatt",
+                  "amdahl_f_fit", "amdahl_max_speedup", "amdahl_speedup_fit",
+                  "serial_frac_measured", "amdahl_speedup_measured",
+                  "serial_s", "compute_s", "imbalance_s", "mpi_overhead_s",
+                  "serial_frac", "imbalance_frac", "mpi_overhead_frac",
                   "throughput_per_s", "allreduce_latency_s", "latency_frac",
                   "max_temp_c", "throttle_flags",
                   "result", "error", "result_ok"]
@@ -83,7 +106,8 @@ SUMMARY_FIELDS = ["N", "procs", "nodes", "n_per_proc", "repeats",
 def parse_args():
     p = argparse.ArgumentParser(
         description="MPI scaling study (see the file docstring).")
-    p.add_argument("algorithm", help="sieve | pi | integrate[:pi|sin|gauss|crazy]")
+    p.add_argument("algorithm",
+                   help=f"sieve | integrate[:{'|'.join(INTEGRANDS)}]")
     p.add_argument("max_n", type=lambda s: int(float(s)),
                    help="final (largest) problem size, e.g. 1e9")
     p.add_argument("--min-n", type=lambda s: int(float(s)), default=1000,
@@ -132,22 +156,19 @@ def make_counts(arg, world, cores_per_node):
 
 
 def exact_value(algorithm):
-    if algorithm == "pi":
-        return math.pi
     if algorithm.split(":")[0] == "integrate":
         return INTEGRANDS[algorithm.partition(":")[2] or "pi"][3]
     return None  # sieve: compared against the baseline run instead
 
 
 def result_ok(algorithm, result, reference):
-    """1/0 for deterministic algorithms, None where runs legitimately differ."""
+    """1/0 whether `result` agrees with the baseline run."""
     if reference is None or result is None:
         return None
     if algorithm == "sieve":
         return int(result == reference)
-    if algorithm.startswith("integrate"):
-        return int(math.isclose(result, reference, rel_tol=1e-9))
-    return None  # Monte Carlo pi: every process count draws different samples
+    # float sums differ slightly with the summation order
+    return int(math.isclose(result, reference, rel_tol=1e-9))
 
 
 def pi_health():
@@ -174,19 +195,35 @@ def allreduce_latency(sub, reps=200):
     return sub.allreduce((MPI.Wtime() - t0) / reps, op=MPI.MAX)
 
 
-def timed_run(comm, sub, work, n, trial):
-    """One timed run; the time is the slowest process (None outside `sub`)."""
-    comm.Barrier()                      # everyone starts together
-    if sub == MPI.COMM_NULL:
-        return None, None
-    t0 = MPI.Wtime()
-    result = work(sub, n, trial)
-    t = sub.allreduce(MPI.Wtime() - t0, op=MPI.MAX)
-    return t, result
-
-
 def blank(v):
     return "" if v is None or (isinstance(v, float) and math.isnan(v)) else v
+
+
+def _fmt(v, fmt, none="-"):
+    return none if v is None else format(v, fmt)
+
+
+def finish_n(n, rows, summary_w, summary_f):
+    """Add the per-N Amdahl columns to `rows`, write them, print one line."""
+    base = rows[0]
+    f_meas = base["serial_frac"] if base["procs"] == 1 else None
+    pts = [(r["procs"], r["speedup"]) for r in rows]
+    f_fit = an.amdahl_fit(pts)
+    for r in rows:
+        k = r["procs"]
+        r["amdahl_f_fit"] = f_fit
+        r["amdahl_max_speedup"] = (None if f_fit is None or f_fit < 1e-9
+                                   else 1 / f_fit)
+        r["amdahl_speedup_fit"] = an.amdahl_speedup(f_fit, k)
+        r["serial_frac_measured"] = f_meas
+        r["amdahl_speedup_measured"] = an.amdahl_speedup(f_meas, k)
+        summary_w.writerow({k_: blank(r.get(k_)) for k_ in SUMMARY_FIELDS})
+    summary_f.flush()
+    ksat = an.saturation_k(sorted(pts))
+    print(f"  -> N={n:,}: Amdahl f fitted = {_fmt(f_fit, '.5f')} "
+          f"(max speedup {an._limit(f_fit)}), f measured = "
+          f"{_fmt(f_meas, '.5f')}, k_sat = "
+          f"{'>=' + str(pts[-1][0]) if ksat is None else ksat}", flush=True)
 
 
 # ------------------------------------------------------------------- main
@@ -198,7 +235,7 @@ def main():
     work = get_workload(args.algorithm)
     if work is None:
         if rank == 0:
-            print("algorithm must be 'sieve', 'pi' or "
+            print("algorithm must be 'sieve' or "
                   f"'integrate[:{'|'.join(INTEGRANDS)}]'")
         return
 
@@ -207,7 +244,7 @@ def main():
         if rank == 0:
             print(f"no usable process counts (mpirun -np gave {world})")
         return
-    # every process needs a non-empty block (the sieve breaks on empty ones)
+    # keep every process's block reasonably sized at the smallest N
     min_n = max(args.min_n, 4 * counts[-1])
     sizes = make_sizes(min_n, max(args.max_n, min_n), args.points)
 
@@ -243,6 +280,8 @@ def main():
     prev_base = None                    # (N, baseline mean time) on rank 0
     t_start = time.time()
     stop_reason = None
+    n_rows = []                         # summary rows of the current N (rank 0)
+    n = None
 
     try:
         for n in sizes:
@@ -263,6 +302,7 @@ def main():
 
             reference = base_mean = base_min = None
             base_k = counts[0]
+            n_rows = []
 
             for k in counts:
                 sub = comm.Split(0 if rank < k else MPI.UNDEFINED, rank)
@@ -273,14 +313,13 @@ def main():
                     latency_cache[k] = comm.bcast(lat, root=0)
 
                 # trial 0 = warm-up (recorded, but excluded from statistics)
-                t, res = timed_run(comm, sub, work, n, 0)
+                t, res, bd = timed_run(comm, sub, work, n, 0)
                 t_warm = comm.bcast(t, root=0)
                 reps = max(args.min_repeats,
                            min(args.repeats, int(args.config_budget // max(t_warm, 1e-9))))
-                trials = [(0, t, res)]
+                trials = [(0, t, res, bd)]
                 for trial in range(1, reps + 1):
-                    t, res = timed_run(comm, sub, work, n, trial)
-                    trials.append((trial, t, res))
+                    trials.append((trial, *timed_run(comm, sub, work, n, trial)))
                 if sub != MPI.COMM_NULL:
                     sub.Free()
 
@@ -294,17 +333,22 @@ def main():
                     reference = trials[1][2]
                 timed = [x for x in trials if x[0] > 0]
                 times = [x[1] for x in timed]
-                for trial, t, res in trials:
+                for trial, t, res, bd in trials:
                     raw_w.writerow({
                         "N": n, "procs": k, "nodes": nodes, "trial": trial,
-                        "warmup": int(trial == 0), "time_s": t, "result": res,
+                        "warmup": int(trial == 0), "time_s": t,
+                        **{key: bd[key] for key in BREAKDOWN_KEYS},
+                        "result": res,
                         "error": blank(None if exact is None else abs(res - exact)),
                         "result_ok": blank(result_ok(args.algorithm, res, reference)),
                     })
+                raw_f.flush()
                 mean = statistics.mean(times)
                 if k == base_k:
                     base_mean, base_min = mean, min(times)
                 speedup = base_k * base_mean / mean
+                avg = {key: statistics.mean(x[3][key] for x in timed)
+                       for key in BREAKDOWN_KEYS}
                 temps = [h[0] for h in health[:k] if not math.isnan(h[0])]
                 flags = 0
                 for h in health[:k]:
@@ -322,8 +366,11 @@ def main():
                     "speedup": speedup,
                     "speedup_best": base_k * base_min / min(times),
                     "efficiency": speedup / k,
-                    "karp_flatt": ((1 / speedup - 1 / k) / (1 - 1 / k)
-                                   if k > 1 and speedup > 0 else None),
+                    "karp_flatt": an.karp_flatt(speedup, k),
+                    **avg,
+                    "serial_frac": avg["serial_s"] / mean,
+                    "imbalance_frac": avg["imbalance_s"] / mean,
+                    "mpi_overhead_frac": avg["mpi_overhead_s"] / mean,
                     "throughput_per_s": n / mean,
                     "allreduce_latency_s": latency_cache[k],
                     "latency_frac": latency_cache[k] / mean,
@@ -333,10 +380,7 @@ def main():
                     "error": None if exact is None else abs(avg_result - exact),
                     "result_ok": (None if None in oks else int(all(oks))),
                 }
-                summary_rows.append(row)
-                summary_w.writerow({k_: blank(v) for k_, v in row.items()})
-                raw_f.flush()
-                summary_f.flush()
+                n_rows.append(row)
 
                 warn = ""
                 if row["result_ok"] == 0:
@@ -345,12 +389,20 @@ def main():
                     warn += "  !! Pi throttling NOW"
                 print(f"  N={n:>15,} k={k:>3} nodes={nodes} reps={len(times):>2} "
                       f"mean={mean:9.4f}s speedup={speedup:6.2f}x "
-                      f"eff={speedup / k:5.0%}{warn}", flush=True)
+                      f"eff={speedup / k:5.0%} KF={_fmt(row['karp_flatt'], '7.4f', '      -')} "
+                      f"MPI ovh={avg['mpi_overhead_s'] * 1e3:8.3f}ms "
+                      f"({row['mpi_overhead_frac']:6.2%}){warn}", flush=True)
 
             if rank == 0:
                 prev_base = (n, base_mean)
+                finish_n(n, n_rows, summary_w, summary_f)
+                summary_rows.extend(n_rows)
+                n_rows = []
     finally:
         if rank == 0:
+            if n_rows:                  # interrupted halfway through an N
+                finish_n(n, n_rows, summary_w, summary_f)
+                summary_rows.extend(n_rows)
             raw_f.close()
             summary_f.close()
 
@@ -360,13 +412,13 @@ def main():
             print(f"\nStopped early: {stop_reason}")
         if not summary_rows:
             return
-        text = analyze_scaling.report(summary_rows)
+        text = an.report(summary_rows)
         print("\n" + text)
         with open(f"{prefix}_report.txt", "w") as f:
             f.write(text + "\n")
         try:
-            analyze_scaling.plot(summary_rows, f"{prefix}.png",
-                                 title=f"{args.algorithm}  (hosts: {dict(Counter(names))})")
+            an.plot(summary_rows, f"{prefix}.png",
+                    title=f"{args.algorithm}  (hosts: {dict(Counter(names))})")
             print(f"\nSaved {prefix}.png")
         except ImportError:
             print("\nmatplotlib not installed: skipped the PNG "
