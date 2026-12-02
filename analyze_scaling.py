@@ -4,8 +4,9 @@ Analyse and plot the summary CSV written by mpi_scaling_study.py.
 
     python3 analyze_scaling.py scaling_sieve_20261202_101500_summary.csv
 
-Needs only the standard library for the text report; the PNG needs
+Needs only the standard library for the text report; the PNGs need
 matplotlib (run it on your laptop if the Pis don't have it).
+Each graph is saved separately in the folder <prefix>_plots/ (see PLOT_NAMES).
 
 Terms used in the report
   speedup     S(k) = T(baseline) / T(k)         (baseline = 1 process)
@@ -31,6 +32,7 @@ Terms used in the report
 """
 import csv
 import math
+import os
 import sys
 
 MARGINAL_LIMIT = 0.5
@@ -256,90 +258,123 @@ def report(rows):
 
 
 # ---------------------------------------------------------------- plotting
-def plot(rows, path, title=""):
+PLOT_NAMES = ("time", "speedup", "overhead", "strong_scaling", "efficiency",
+              "karp_flatt")
+
+
+def plot(rows, prefix, title=""):
+    """Write each graph to its own PNG in the folder <prefix>_plots/
+    (created if needed): <name>.png for every name in PLOT_NAMES. The
+    overhead graph is skipped for CSVs without those columns.
+    Returns the list of files written."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
+    if prefix.endswith(".png"):
+        prefix = prefix[:-4]
+    folder = f"{prefix}_plots"
+    os.makedirs(folder, exist_ok=True)
     by_n = group(rows)
     ns = sorted(by_n)
     ks = sorted({r["procs"] for r in rows})
     cmap = plt.get_cmap("viridis")
     color = {k: cmap(i / max(1, len(ks) - 1) * 0.9) for i, k in enumerate(ks)}
-
-    fig, ax = plt.subplots(2, 3, figsize=(20, 10))
-
-    for k in ks:
-        xs = [n for n in ns if k in by_n[n]]
-        ax[0, 0].plot(xs, [by_n[n][k]["mean_s"] for n in xs], marker="o",
-                      ms=3, color=color[k], label=f"{k}")
-        ax[0, 1].plot(xs, [by_n[n][k]["speedup"] for n in xs], marker="o",
-                      ms=3, color=color[k], label=f"{k}")
-    ax[0, 0].set(xscale="log", yscale="log", xlabel="N", ylabel="mean time (s)",
-                 title="Time vs problem size")
-    ax[0, 1].axhline(1.0, color="red", ls="--", lw=1, label="speedup = 1")
-    ax[0, 1].set(xscale="log", xlabel="N", ylabel="speedup vs 1 process",
-                 title="Speedup vs problem size (above the red line = MPI wins)")
-    ax[0, 0].legend(title="processes", fontsize=8)
-    ax[0, 1].legend(title="processes", fontsize=8)
-
-    # MPI overhead share of the run time
-    any_ovh = False
-    for k in ks:
-        xs = [n for n in ns if k in by_n[n]
-              and (by_n[n][k].get("mpi_overhead_frac") or 0) > 0]
-        if xs:
-            any_ovh = True
-            ax[0, 2].plot(xs, [by_n[n][k]["mpi_overhead_frac"] for n in xs],
-                          marker="o", ms=3, color=color[k], label=f"{k}")
-    if any_ovh:
-        ax[0, 2].set(xscale="log", yscale="log", xlabel="N",
-                     ylabel="MPI overhead / run time",
-                     title="MPI message-passing overhead share")
-        ax[0, 2].legend(title="processes", fontsize=8)
-    else:
-        ax[0, 2].set_axis_off()
-        ax[0, 2].text(0.5, 0.5, "no MPI overhead columns in this CSV",
-                      ha="center", va="center")
-
     picks = sorted({ns[round(i * (len(ns) - 1) / min(5, len(ns) - 1))]
                     for i in range(min(5, len(ns) - 1) + 1)}) if len(ns) > 1 else ns
+    pick_color = {n: plt.get_cmap("tab10")(i % 10) for i, n in enumerate(picks)}
+    written = []
+
+    def save(fig, ax, name, heading):
+        ax.set_title(heading)
+        if title:
+            fig.suptitle(title, fontsize=9)
+        fig.tight_layout()
+        path = os.path.join(folder, f"{name}.png")
+        fig.savefig(path, dpi=130)
+        plt.close(fig)
+        written.append(path)
+
+    def per_k_vs_n(field, keep=lambda v: v is not None):
+        fig, ax = plt.subplots(figsize=(9, 6))
+        drawn = False
+        for k in ks:
+            xs = [n for n in ns if k in by_n[n] and keep(by_n[n][k].get(field))]
+            if xs:
+                drawn = True
+                ax.plot(xs, [by_n[n][k][field] for n in xs], marker="o",
+                        ms=3, color=color[k], label=f"{k}")
+        return fig, ax, drawn
+
+    # 1. time vs N
+    fig, ax, _ = per_k_vs_n("mean_s")
+    ax.set(xscale="log", yscale="log", xlabel="N", ylabel="mean time (s)")
+    ax.legend(title="processes", fontsize=8)
+    save(fig, ax, "time", "Time vs problem size")
+
+    # 2. speedup vs N
+    fig, ax, _ = per_k_vs_n("speedup")
+    ax.axhline(1.0, color="red", ls="--", lw=1, label="speedup = 1")
+    ax.set(xscale="log", xlabel="N", ylabel="speedup vs 1 process")
+    ax.legend(title="processes", fontsize=8)
+    save(fig, ax, "speedup",
+         "Speedup vs problem size (above the red line = MPI wins)")
+
+    # 3. MPI overhead share vs N (log axis: only positive values)
+    fig, ax, drawn = per_k_vs_n("mpi_overhead_frac",
+                                keep=lambda v: v is not None and v > 0)
+    if drawn:
+        ax.set(xscale="log", yscale="log", xlabel="N",
+               ylabel="MPI overhead / run time")
+        ax.legend(title="processes", fontsize=8)
+        save(fig, ax, "overhead", "MPI message-passing overhead share")
+    else:
+        plt.close(fig)
+
+    # 4. strong scaling at selected N, with the Amdahl fit
+    fig, ax = plt.subplots(figsize=(9, 6))
     for n in picks:
         pts = sorted((k, r["speedup"]) for k, r in by_n[n].items())
-        line, = ax[1, 0].plot([p[0] for p in pts], [p[1] for p in pts],
-                              marker="o", label=f"N={n:,}")
+        ax.plot([p[0] for p in pts], [p[1] for p in pts], marker="o",
+                color=pick_color[n], label=f"N={n:,}")
         f = amdahl_fit(pts)
         if f is not None:
-            ax[1, 0].plot(ks, [amdahl_speedup(f, k) for k in ks], ls=":",
-                          color=line.get_color(), lw=1)
+            ax.plot(ks, [amdahl_speedup(f, k) for k in ks], ls=":",
+                    color=pick_color[n], lw=1)
+    ax.plot(ks, ks, "k--", lw=1, label="ideal")
+    ax.set(xlabel="processes", ylabel="speedup")
+    ax.legend(fontsize=8)
+    save(fig, ax, "strong_scaling",
+         "Strong scaling at selected N (dotted = Amdahl fit)")
+
+    # 5. efficiency heat map
+    fig, ax = plt.subplots(figsize=(9, 6))
+    grid = [[by_n[n][k]["efficiency"] if k in by_n[n] else float("nan")
+             for k in ks] for n in ns]
+    im = ax.imshow(grid, aspect="auto", origin="lower", vmin=0, vmax=1,
+                   cmap="viridis")
+    ax.set_xticks(range(len(ks)), [str(k) for k in ks])
+    step = max(1, len(ns) // 8)
+    ax.set_yticks(range(0, len(ns), step),
+                  [f"{ns[i]:.1e}" for i in range(0, len(ns), step)])
+    ax.set(xlabel="processes", ylabel="N")
+    fig.colorbar(im, ax=ax, label="efficiency")
+    save(fig, ax, "efficiency", "Parallel efficiency")
+
+    # 6. Karp-Flatt vs k at selected N
+    fig, ax = plt.subplots(figsize=(9, 6))
+    for n in picks:
         kf = [(k, r["karp_flatt"]) for k, r in sorted(by_n[n].items())
               if r.get("karp_flatt") is not None]
         if kf:
-            ax[1, 2].plot([p[0] for p in kf], [p[1] for p in kf], marker="o",
-                          color=line.get_color(), label=f"N={n:,}")
-    ax[1, 0].plot(ks, ks, "k--", lw=1, label="ideal")
-    ax[1, 0].set(xlabel="processes", ylabel="speedup",
-                 title="Strong scaling at selected N (dotted = Amdahl fit)")
-    ax[1, 0].legend(fontsize=8)
-    ax[1, 2].set(xlabel="processes", ylabel="Karp-Flatt e",
-                 title="Karp-Flatt metric (rising = overhead grows with k)")
-    ax[1, 2].legend(fontsize=8)
+            ax.plot([p[0] for p in kf], [p[1] for p in kf], marker="o",
+                    color=pick_color[n], label=f"N={n:,}")
+    ax.set(xlabel="processes", ylabel="Karp-Flatt e")
+    ax.legend(fontsize=8)
+    save(fig, ax, "karp_flatt",
+         "Karp-Flatt metric (rising = overhead grows with k)")
 
-    grid = [[by_n[n][k]["efficiency"] if k in by_n[n] else float("nan")
-             for k in ks] for n in ns]
-    im = ax[1, 1].imshow(grid, aspect="auto", origin="lower", vmin=0, vmax=1,
-                         cmap="viridis")
-    ax[1, 1].set_xticks(range(len(ks)), [str(k) for k in ks])
-    step = max(1, len(ns) // 8)
-    ax[1, 1].set_yticks(range(0, len(ns), step), [f"{ns[i]:.1e}" for i in range(0, len(ns), step)])
-    ax[1, 1].set(xlabel="processes", ylabel="N", title="Parallel efficiency")
-    fig.colorbar(im, ax=ax[1, 1], label="efficiency")
-
-    if title:
-        fig.suptitle(title)
-    fig.tight_layout()
-    fig.savefig(path, dpi=130)
-    plt.close(fig)
+    return written
 
 
 def main():
@@ -348,12 +383,12 @@ def main():
         return
     rows = load_summary(sys.argv[1])
     print(report(rows))
-    png = sys.argv[1].replace("_summary.csv", "") + ".png"
+    prefix = sys.argv[1].replace("_summary.csv", "")
     try:
-        plot(rows, png, title=sys.argv[1])
-        print(f"\nSaved {png}")
+        written = plot(rows, prefix, title=sys.argv[1])
+        print("\nSaved " + ", ".join(written))
     except ImportError:
-        print("\n(matplotlib not installed: skipped the PNG)")
+        print("\n(matplotlib not installed: skipped the PNGs)")
 
 
 if __name__ == "__main__":

@@ -51,7 +51,11 @@ Output files (prefix chosen with --out)
                           speedup, efficiency, Karp-Flatt, Amdahl, overhead, ...
     <prefix>_meta.json    arguments, hosts, library versions
     <prefix>_report.txt   crossover N, saturation point, Amdahl fit, overhead
-    <prefix>.png          plots (if matplotlib is installed)
+    <prefix>_plots/       one PNG per graph: time, speedup, overhead,
+                          strong_scaling, efficiency, karp_flatt
+                          (if matplotlib is installed)
+    The prefix may contain a folder, e.g. --out results/sieve_1e9 puts
+    everything in results/ (the folder is created if it does not exist).
 """
 import os
 
@@ -132,7 +136,8 @@ def parse_args():
     p.add_argument("--time-limit", type=float, default=0.0,
                    help="overall wall-clock limit in seconds (default: none)")
     p.add_argument("--out", default=None,
-                   help="output prefix (default scaling_<algorithm>_<time>)")
+                   help="output prefix, may include a folder, e.g. "
+                        "results/sieve (default scaling_<algorithm>_<time>)")
     return p.parse_args()
 
 
@@ -256,6 +261,7 @@ def main():
     raw_f = summary_f = raw_w = summary_w = None
     summary_rows = []
     if rank == 0:
+        os.makedirs(os.path.dirname(prefix) or ".", exist_ok=True)
         raw_f = open(f"{prefix}_raw.csv", "w", newline="")
         summary_f = open(f"{prefix}_summary.csv", "w", newline="")
         raw_w = csv.DictWriter(raw_f, RAW_FIELDS)
@@ -417,11 +423,11 @@ def main():
         with open(f"{prefix}_report.txt", "w") as f:
             f.write(text + "\n")
         try:
-            an.plot(summary_rows, f"{prefix}.png",
-                    title=f"{args.algorithm}  (hosts: {dict(Counter(names))})")
-            print(f"\nSaved {prefix}.png")
+            written = an.plot(summary_rows, prefix,
+                              title=f"{args.algorithm}  (hosts: {dict(Counter(names))})")
+            print("\nSaved " + ", ".join(written))
         except ImportError:
-            print("\nmatplotlib not installed: skipped the PNG "
+            print("\nmatplotlib not installed: skipped the PNGs "
                   f"(run analyze_scaling.py on {prefix}_summary.csv elsewhere)")
         print(f"Saved {prefix}_raw.csv, {prefix}_summary.csv, "
               f"{prefix}_meta.json, {prefix}_report.txt")
