@@ -1,0 +1,53 @@
+N from 1,000 to 1,000,000,000 (15 sizes), process counts [1, 2, 4, 8, 12, 16]
+
+=== 1. When does MPI start to pay off? (smallest N from which the condition holds for all larger N) ===
+procs nodes      speedup > 1    efficiency >= 50%    efficiency >= 80%
+    2     1           19,307               19,307                never
+    4     1          138,950                never                never
+    8     2        1,000,000                never                never
+   12     3        1,000,000                never                never
+   16     4        7,196,857                never                never
+
+=== 2. Per problem size (Amdahl) ===
+               N best k  best t(s)  speedup   eff  f fitted      max S  f measured      max S  k_sat
+           1,000      2     0.0004    1.09x   55%   1.00000       1.0x     0.35825       2.8x      1
+           2,683      2     0.0004    1.16x   58%   1.00000       1.0x     0.37207       2.7x      1
+           7,197      1     0.0004    1.00x  100%   1.00000       1.0x     0.26550       3.8x      1
+          19,307      4     0.0005    1.32x   33%   1.00000       1.0x     0.29290       3.4x      1
+          51,795      2     0.0008    1.34x   67%   1.00000       1.0x     0.19099       5.2x      1
+         138,950      4     0.0011    2.04x   51%   1.00000       1.0x     0.07924      12.6x      2
+         372,759      4     0.0029    1.78x   45%   1.00000       1.0x     0.03919      25.5x      2
+       1,000,000      8     0.0089    3.89x   49%   0.32951       3.0x     0.00656     152.4x      2
+       2,682,696     12     0.0244    4.62x   39%   0.64334       1.6x     0.00211     474.5x      1
+       7,196,857     16     0.0781    4.49x   28%   0.47083       2.1x     0.00081    1236.5x      1
+      19,306,977     16     0.2152    4.44x   28%   0.35693       2.8x     0.00029    3434.2x      1
+      51,794,747     16     0.6492    4.22x   26%   0.35200       2.8x     0.00012    8200.1x      1
+     138,949,549     16     1.7012    4.59x   29%   0.34968       2.9x     0.00005   20314.2x      1
+     372,759,372     16     4.6382    5.04x   31%   0.31490       3.2x     0.00002   53798.8x      1
+   1,000,000,000     16    12.8548    5.09x   32%   0.31764       3.1x     0.00001  111026.5x      1
+f fitted includes MPI overhead and imbalance; f measured is only the work every rank repeats. The gap between them is the cost of parallelising.
+
+=== 3. Scaling at the largest N = 1,000,000,000 (Amdahl f = 0.31764) ===
+procs nodes    mean(s)  speedup  Amdahl S   eff  marginal  Karp-Flatt  MPI ovh(ms)   ovh%  imbal%  latency(us)
+    1     1    65.4197    1.00x     1.00x  100%         -           -       52.889  0.08%   0.00%           20
+    2     1    55.5406    1.18x     1.52x   59%      0.18      0.6980       30.941  0.06%   2.32%           49
+    4     1    48.4802    1.35x     2.05x   34%      0.09      0.6548       23.029  0.05%   2.88%           69
+    8     2    24.4785    2.67x     2.48x   33%      0.33      0.2848       31.380  0.13%   4.03%        16421
+   12     3    16.9365    3.86x     2.67x   32%      0.30      0.1915       91.240  0.54%   6.22%        15164
+   16     4    12.8548    5.09x     2.78x   32%      0.31      0.1429       59.861  0.47%   6.87%        38079
+-> adding processes beyond 1 gives less than 0.5 of a process worth of speedup each.
+
+How to read this: a Karp-Flatt value that grows with k means overhead (communication/imbalance) rather than inherently serial code; if it jumps when 'nodes' goes up, the network is the limit.
+
+=== 4. MPI message-passing overhead per process count ===
+procs nodes  median ovh(ms)  max ovh(ms)  ovh% at smallest N  ovh% at largest N
+    1     1           0.515       52.889              25.28%              0.08%
+    2     1           0.215       30.941              30.35%              0.06%
+    4     1           0.483       23.029              35.49%              0.05%
+    8     2           7.912      119.635              95.81%              0.13%
+   12     3          17.998      200.511              96.24%              0.54%
+   16     4          33.874      281.004              99.68%              0.47%
+The overhead is roughly a fixed time per run, so its share falls as N grows: that is why MPI only pays off above some N.
+
+=== Warnings ===
+- 23 configurations have run-to-run noise above 15% (std/mean); treat their speedup with care.

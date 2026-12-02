@@ -1,0 +1,71 @@
+{
+  "started": "2026-12-02T16:50:18",
+  "args": {
+    "algorithm": "sieve",
+    "max_n": 1000000000,
+    "min_n": 1000,
+    "points": 15,
+    "repeats": 3,
+    "min_repeats": 2,
+    "config_budget": 30.0,
+    "counts": null,
+    "cores_per_node": 4,
+    "max_run_time": 300.0,
+    "time_limit": 0.0,
+    "out": null
+  },
+  "sizes": [
+    1000,
+    2683,
+    7197,
+    19307,
+    51795,
+    138950,
+    372759,
+    1000000,
+    2682696,
+    7196857,
+    19306977,
+    51794747,
+    138949549,
+    372759372,
+    1000000000
+  ],
+  "counts": [
+    1,
+    2,
+    4,
+    8,
+    12,
+    16
+  ],
+  "world_size": 16,
+  "processes_per_host": {
+    "cluster-node-0": 4,
+    "cluster-node-1": 4,
+    "cluster-node-2": 4,
+    "cluster-node-3": 4
+  },
+  "rank_to_host": [
+    "cluster-node-0",
+    "cluster-node-0",
+    "cluster-node-0",
+    "cluster-node-0",
+    "cluster-node-1",
+    "cluster-node-1",
+    "cluster-node-1",
+    "cluster-node-1",
+    "cluster-node-2",
+    "cluster-node-2",
+    "cluster-node-2",
+    "cluster-node-2",
+    "cluster-node-3",
+    "cluster-node-3",
+    "cluster-node-3",
+    "cluster-node-3"
+  ],
+  "mpi_library": "Open MPI v5.0.7, package: Debian OpenMPI, ident: 5.0.7, repo rev: v5.0.7, Feb 14, 2025\u0000",
+  "python": "3.13.5",
+  "numpy": "2.2.4",
+  "machine": "aarch64"
+}
