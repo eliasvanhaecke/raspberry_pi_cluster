@@ -238,8 +238,7 @@ def main():
         limit = "unbounded" if f_meas < 1e-6 else f"{1 / f_meas:.1f}x"
         print(f"Measured serial fraction (serial phase / 1-process time): "
               f"f = {f_meas:.5f} -> limit {limit}")
-        print("  If the fitted f is clearly larger than the measured f, the "
-              "difference is MPI overhead + load imbalance, not serial code.")
+        #If the fitted f is clearly larger than the measured f, the difference is MPI overhead + load imbalance, not serial code
 
     fields = ["procs", "nodes", "mean_s", "std_s", "best_s", "speedup",
               "efficiency", "karp_flatt", "amdahl_f_fit", "amdahl_speedup_fit",

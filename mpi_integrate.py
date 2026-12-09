@@ -55,13 +55,14 @@ def integrate_block(f, a: float, h: float, lo: int, hi: int):
     """Simpson's rule over sub-intervals lo..hi-1 (indices, hi exclusive).
 
     Sub-interval i is [a + i*h, a + (i+1)*h]. Returns the partial integral.
+
+    Each rank integrates its own block in numpy chunks of 1M points.
     """
     total = 0.0
     start = lo
     while start < hi:
         end = min(start + CHUNK, hi)
-        # x_start .. x_end  (end - start + 1 points, shared endpoints
-        # between consecutive sub-intervals are evaluated only once)
+        # x_start .. x_end  (end - start + 1 points, shared endpoints between consecutive sub-intervals are evaluated only once)
         x = a + h * np.arange(start, end + 1, dtype=np.float64)
         fx = f(x)
         mid = f(x[:-1] + 0.5 * h)
